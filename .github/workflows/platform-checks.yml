@@ -39,10 +39,10 @@ jobs:
 
       - name: Gateway config passes nginx -t
         run: |
-          docker run --rm -e NGINX_RESOLVER=127.0.0.11 \
+          docker run --rm -e NGINX_RESOLVER=127.0.0.11 -e SERVICE_DNS_SUFFIX= \
             -v "$PWD/gateway/nginx.conf.template:/etc/nginx/templates/default.conf.template:ro" \
             nginx:1.27-alpine sh -c \
-            'envsubst "\$NGINX_RESOLVER" < /etc/nginx/templates/default.conf.template > /etc/nginx/conf.d/default.conf && nginx -t'
+            'envsubst "\$NGINX_RESOLVER \$SERVICE_DNS_SUFFIX" < /etc/nginx/templates/default.conf.template > /etc/nginx/conf.d/default.conf && nginx -t'
 
       - name: Prometheus config, alert rules and alert unit tests pass promtool
         run: |

@@ -1,0 +1,224 @@
+{{- if .Values.infra.enabled }}
+{{- $p := .Values.infra.persistence }}
+{{- /* Demo-grade single-replica backing services. Use managed ones in production (infra.enabled=false). */}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init
+  labels:
+    {{- include "shop.labels" (dict "root" . "name" "postgres") | nindent 4 }}
+data:
+  init.sql: |
+    CREATE DATABASE users_db;
+    CREATE DATABASE orders_db;
+    CREATE DATABASE payments_db;
+    CREATE DATABASE notifications_db;
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rabbitmq-config
+  labels:
+    {{- include "shop.labels" (dict "root" . "name" "rabbitmq") | nindent 4 }}
+data:
+  enabled_plugins: |
+    [rabbitmq_management,rabbitmq_prometheus].
+  90-prometheus.conf: |
+    prometheus.return_per_object_metrics = true
+{{- range $name, $spec := dict "postgres" (dict "port" 5432 "mount" "/var/lib/postgresql/data") "mysql" (dict "port" 3306 "mount" "/var/lib/mysql") "redis" (dict "port" 6379 "mount" "/data") "rabbitmq" (dict "port" 5672 "mount" "/var/lib/rabbitmq") }}
+{{- $ctx := dict "root" $ "name" $name }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "shop.labels" $ctx | nindent 4 }}
+spec:
+  selector:
+    {{- include "shop.selectorLabels" $ctx | nindent 4 }}
+  ports:
+    - name: {{ $name }}
+      port: {{ $spec.port }}
+    {{- if eq $name "rabbitmq" }}
+    - name: management
+      port: 15672
+    - name: metrics
+      port: 15692
+    {{- end }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "shop.labels" $ctx | nindent 4 }}
+    app.kubernetes.io/component: infra
+spec:
+  serviceName: {{ $name }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "shop.selectorLabels" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "shop.labels" $ctx | nindent 8 }}
+        app.kubernetes.io/component: infra
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: {{ $name }}
+          {{- if eq $name "postgres" }}
+          image: {{ $.Values.infra.postgres.image }}
+          env:
+            - name: POSTGRES_USER
+              {{- include "shop.secretRef" (dict "root" $ "key" "postgres-user") | nindent 14 }}
+            - name: POSTGRES_PASSWORD
+              {{- include "shop.secretRef" (dict "root" $ "key" "postgres-password") | nindent 14 }}
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d postgres"]
+            periodSeconds: 5
+          {{- else if eq $name "mysql" }}
+          image: {{ $.Values.infra.mysql.image }}
+          env:
+            - name: MYSQL_ROOT_PASSWORD
+              {{- include "shop.secretRef" (dict "root" $ "key" "mysql-root-password") | nindent 14 }}
+            - name: MYSQL_DATABASE
+              value: {{ $.Values.hosts.mysqlDatabase | quote }}
+            - name: MYSQL_USER
+              {{- include "shop.secretRef" (dict "root" $ "key" "mysql-user") | nindent 14 }}
+            - name: MYSQL_PASSWORD
+              {{- include "shop.secretRef" (dict "root" $ "key" "mysql-password") | nindent 14 }}
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysqladmin ping -h 127.0.0.1 -uroot --silent"]
+            initialDelaySeconds: 15
+            periodSeconds: 5
+          {{- else if eq $name "redis" }}
+          image: {{ $.Values.infra.redis.image }}
+          args: ["redis-server", "--appendonly", "yes"]
+          readinessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            periodSeconds: 5
+          {{- else }}
+          image: {{ $.Values.infra.rabbitmq.image }}
+          env:
+            - name: RABBITMQ_DEFAULT_USER
+              {{- include "shop.secretRef" (dict "root" $ "key" "rabbitmq-user") | nindent 14 }}
+            - name: RABBITMQ_DEFAULT_PASS
+              {{- include "shop.secretRef" (dict "root" $ "key" "rabbitmq-password") | nindent 14 }}
+          readinessProbe:
+            exec:
+              command: ["rabbitmq-diagnostics", "-q", "ping"]
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 5
+          {{- end }}
+          resources:
+            {{- toYaml (index $.Values.infra $name).resources | nindent 12 }}
+          ports:
+            - containerPort: {{ $spec.port }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ $spec.mount }}
+            {{- if eq $name "postgres" }}
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+            {{- end }}
+            {{- if eq $name "rabbitmq" }}
+            - name: config
+              mountPath: /etc/rabbitmq/enabled_plugins
+              subPath: enabled_plugins
+            - name: config
+              mountPath: /etc/rabbitmq/conf.d/90-prometheus.conf
+              subPath: 90-prometheus.conf
+            {{- end }}
+      {{- if or (eq $name "postgres") (eq $name "rabbitmq") (not $p.enabled) }}
+      volumes:
+        {{- if eq $name "postgres" }}
+        - name: init
+          configMap:
+            name: postgres-init
+        {{- end }}
+        {{- if eq $name "rabbitmq" }}
+        - name: config
+          configMap:
+            name: rabbitmq-config
+        {{- end }}
+        {{- if not $p.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+      {{- end }}
+  {{- if $p.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if $p.storageClass }}
+        storageClassName: {{ $p.storageClass }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $p.size }}
+  {{- end }}
+{{- end }}
+{{- if .Values.infra.mailpit.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mailpit
+  labels:
+    {{- include "shop.labels" (dict "root" . "name" "mailpit") | nindent 4 }}
+spec:
+  selector:
+    {{- include "shop.selectorLabels" (dict "root" . "name" "mailpit") | nindent 4 }}
+  ports:
+    - name: smtp
+      port: 1025
+    - name: http
+      port: 8025
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mailpit
+  labels:
+    {{- include "shop.labels" (dict "root" . "name" "mailpit") | nindent 4 }}
+    app.kubernetes.io/component: infra
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "shop.selectorLabels" (dict "root" . "name" "mailpit") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "shop.labels" (dict "root" . "name" "mailpit") | nindent 8 }}
+        app.kubernetes.io/component: infra
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: mailpit
+          image: {{ .Values.infra.mailpit.image }}
+          ports:
+            - name: smtp
+              containerPort: 1025
+            - name: http
+              containerPort: 8025
+          resources:
+            {{- toYaml .Values.infra.mailpit.resources | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /livez
+              port: http
+{{- end }}
+{{- end }}

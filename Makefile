@@ -7,10 +7,10 @@ NOTIFICATION_DIR := services/notification-service
 FRONTEND_DIR := frontend
 
 .DEFAULT_GOAL := help
-.PHONY: help up down logs ps keys test lint fmt install-dev smoke seed backup clean web-install web-dev web-mock
+.PHONY: help up down logs ps keys test lint fmt install-dev smoke seed backup clean web-install web-dev web-mock helm-check k3s-deploy k3s-uninstall load-test
 
 help: ## Show this help
-	@grep -E '^[a-zA-Z_-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
+	@grep -E '^[a-zA-Z0-9_-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
 
 .env:
 	cp .env.example .env
@@ -88,3 +88,18 @@ backup: ## Dump all databases into ./backups
 
 clean: ## Stop the stack and delete its volumes (destroys data)
 	$(COMPOSE) down -v
+
+helm-check: ## Lint and render the Helm chart, then validate it (needs helm, kubeconform)
+	helm lint deploy/helm/shop --strict
+	helm lint deploy/helm/shop --strict -f deploy/helm/shop/values-k3s.yaml
+	helm template shop deploy/helm/shop -n shop | python3 deploy/helm/tests/check_render.py
+	helm template shop deploy/helm/shop -n shop -f deploy/helm/shop/values-k3s.yaml | kubeconform -strict -summary -ignore-missing-schemas -
+
+k3s-deploy: ## Build images, import them into k3s and install the chart (needs docker, k3s, helm)
+	./scripts/k3s-deploy.sh
+
+k3s-uninstall: ## Remove the Helm release (data volumes and secrets stay)
+	./scripts/k3s-deploy.sh --uninstall
+
+load-test: ## k6 load test: make load-test URL=http://localhost:8080 [PROFILE=load] [SCRIPT=browse|checkout]
+	k6 run -e BASE_URL=$(or $(URL),http://localhost:8080) -e PROFILE=$(or $(PROFILE),smoke) deploy/k6/$(or $(SCRIPT),browse).js

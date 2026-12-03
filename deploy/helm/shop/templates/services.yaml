@@ -1,0 +1,179 @@
+{{- range $name, $svc := .Values.services }}
+{{- $app := printf "%s-service" $name }}
+{{- $ctx := dict "root" $ "name" $app }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $app }}
+  labels:
+    {{- include "shop.labels" $ctx | nindent 4 }}
+    app.kubernetes.io/component: backend
+spec:
+  {{- if not $svc.autoscaling.enabled }}
+  replicas: {{ $svc.replicas }}
+  {{- end }}
+  revisionHistoryLimit: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "shop.selectorLabels" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "shop.labels" $ctx | nindent 8 }}
+        app.kubernetes.io/component: backend
+      {{- if $.Values.metrics.podAnnotations }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ $svc.port | quote }}
+        prometheus.io/path: /metrics
+      {{- end }}
+    spec:
+      {{- include "shop.imagePullSecrets" $ | nindent 6 }}
+      # Kubernetes would inject MYSQL_PORT=tcp://..., REDIS_PORT=... for every Service and clobber our config.
+      enableServiceLinks: false
+      securityContext:
+        {{- toYaml $.Values.podSecurityContext | nindent 8 }}
+        runAsUser: {{ $svc.uid }}
+        runAsGroup: {{ $svc.uid }}
+        fsGroup: {{ $svc.uid }}
+      terminationGracePeriodSeconds: 30
+      {{- if $svc.migrate }}
+      initContainers:
+        # Schema migrations run before the app starts. They take a database lock, so replicas
+        # that start together take turns. Rolling updates therefore need backward-compatible
+        # migrations: old pods keep serving against the new schema until they are replaced.
+        - name: migrate
+          image: {{ include "shop.image" (dict "root" $ "repository" $svc.repository) }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          command:
+            {{- toYaml $svc.migrate | nindent 12 }}
+          env:
+            {{- include "shop.serviceEnv" (dict "root" $ "name" $name "svc" $svc) | nindent 12 }}
+          securityContext:
+            {{- toYaml $.Values.containerSecurityContext | nindent 12 }}
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: keys
+              mountPath: /run/keys
+              readOnly: true
+      {{- end }}
+      containers:
+        - name: {{ $app }}
+          image: {{ include "shop.image" (dict "root" $ "repository" $svc.repository) }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ $svc.port }}
+          env:
+            {{- include "shop.serviceEnv" (dict "root" $ "name" $name "svc" $svc) | nindent 12 }}
+          startupProbe:
+            httpGet:
+              path: {{ $svc.healthPath }}
+              port: http
+            periodSeconds: 3
+            failureThreshold: 40
+          readinessProbe:
+            httpGet:
+              path: {{ $svc.healthPath }}
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "5"]   # let the Service stop routing before SIGTERM
+          securityContext:
+            {{- toYaml $.Values.containerSecurityContext | nindent 12 }}
+          resources:
+            {{- toYaml $svc.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: keys
+              mountPath: /run/keys
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: keys
+          secret:
+            secretName: {{ $.Values.secrets.existingSecret }}
+            defaultMode: 0440
+            items:
+              {{- include "shop.keyItems" $svc | nindent 14 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $app }}
+  labels:
+    {{- include "shop.labels" $ctx | nindent 4 }}
+spec:
+  selector:
+    {{- include "shop.selectorLabels" $ctx | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $svc.port }}
+      targetPort: http
+{{- if $svc.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $app }}
+  labels:
+    {{- include "shop.labels" $ctx | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ $app }}
+  minReplicas: {{ $svc.autoscaling.minReplicas }}
+  maxReplicas: {{ $svc.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ $svc.autoscaling.targetCPUUtilizationPercentage }}
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+{{- end }}
+{{- if $svc.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $app }}
+  labels:
+    {{- include "shop.labels" $ctx | nindent 4 }}
+spec:
+  minAvailable: {{ $svc.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "shop.selectorLabels" $ctx | nindent 6 }}
+{{- end }}
+{{- end }}

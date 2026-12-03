@@ -1,0 +1,52 @@
+name: k8s-e2e
+
+# Manual: installs the chart into a throwaway kind cluster and runs the smoke tests against it.
+# Not wired to pull requests because it builds all seven images and takes several minutes.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kind:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: shop
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+      - name: Build and load images
+        run: |
+          for svc in user product order payment notification; do
+            docker build -q -t ecommerce-local/ecommerce-$svc-service:dev services/$svc-service
+            kind load docker-image ecommerce-local/ecommerce-$svc-service:dev --name shop
+          done
+          for app in storefront admin; do
+            docker build -q --build-arg APP=$app -t ecommerce-local/ecommerce-$app:dev frontend
+            kind load docker-image ecommerce-local/ecommerce-$app:dev --name shop
+          done
+      - name: Secrets and install
+        run: |
+          scripts/k8s-secrets.sh -n shop
+          helm upgrade --install shop deploy/helm/shop -n shop -f deploy/helm/shop/values-k3s.yaml \
+            --set ingress.enabled=false --wait --timeout 10m
+      - name: Smoke tests through the gateway
+        run: |
+          kubectl -n shop port-forward svc/gateway 8080:80 &
+          sleep 3
+          export ADMIN_EMAIL=admin@shop.dev
+          export ADMIN_PASSWORD="$(kubectl -n shop get secret shop-secrets -o jsonpath='{.data.admin-password}' | base64 -d)"
+          ./scripts/smoke-test.sh http://localhost:8080
+          ./scripts/smoke-test-products.sh http://localhost:8080
+          ./scripts/smoke-test-orders.sh http://localhost:8080
+      - name: Dump state on failure
+        if: failure()
+        run: |
+          kubectl -n shop get pods,hpa
+          kubectl -n shop describe pods | tail -200
+          kubectl -n shop logs -l app.kubernetes.io/component=backend --all-containers --tail=80

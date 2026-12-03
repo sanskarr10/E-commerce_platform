@@ -1,0 +1,123 @@
+{{- $ctx := dict "root" . "name" "gateway" }}
+{{- $gw := .Values.gateway }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gateway-config
+  labels:
+    {{- include "shop.labels" $ctx | nindent 4 }}
+data:
+  # A copy of gateway/nginx.conf.template (CI fails if they drift apart).
+  default.conf.template: |
+{{ .Files.Get "files/gateway.conf.template" | indent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  labels:
+    {{- include "shop.labels" $ctx | nindent 4 }}
+    app.kubernetes.io/component: gateway
+spec:
+  {{- if not $gw.autoscaling.enabled }}
+  replicas: {{ $gw.replicas }}
+  {{- end }}
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      {{- include "shop.selectorLabels" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "shop.labels" $ctx | nindent 8 }}
+        app.kubernetes.io/component: gateway
+      annotations:
+        checksum/config: {{ .Files.Get "files/gateway.conf.template" | sha256sum }}
+    spec:
+      {{- include "shop.imagePullSecrets" . | nindent 6 }}
+      # Kubernetes would inject MYSQL_PORT=tcp://..., REDIS_PORT=... for every Service and clobber our config.
+      enableServiceLinks: false
+      containers:
+        - name: nginx
+          image: {{ $gw.image }}
+          ports:
+            - name: http
+              containerPort: 80
+          env:
+            # The image's entrypoint runs envsubst over /etc/nginx/templates/*.template.
+            - name: NGINX_RESOLVER
+              value: {{ default "kube-dns.kube-system.svc.cluster.local" $gw.resolver | quote }}
+            - name: SERVICE_DNS_SUFFIX
+              value: {{ printf ".%s.svc.cluster.local" .Release.Namespace | quote }}
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+          resources:
+            {{- toYaml $gw.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/templates/default.conf.template
+              subPath: default.conf.template
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: gateway-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+  labels:
+    {{- include "shop.labels" $ctx | nindent 4 }}
+spec:
+  selector:
+    {{- include "shop.selectorLabels" $ctx | nindent 4 }}
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+{{- if $gw.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: gateway
+  labels:
+    {{- include "shop.labels" $ctx | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: gateway
+  minReplicas: {{ $gw.autoscaling.minReplicas }}
+  maxReplicas: {{ $gw.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ $gw.autoscaling.targetCPUUtilizationPercentage }}
+{{- end }}
+{{- if $gw.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: gateway
+  labels:
+    {{- include "shop.labels" $ctx | nindent 4 }}
+spec:
+  minAvailable: {{ $gw.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "shop.selectorLabels" $ctx | nindent 6 }}
+{{- end }}

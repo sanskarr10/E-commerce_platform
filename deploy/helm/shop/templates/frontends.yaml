@@ -1,0 +1,64 @@
+{{- range $name := list "storefront" "admin" }}
+{{- $fe := index $.Values.frontends $name }}
+{{- $ctx := dict "root" $ "name" $name }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "shop.labels" $ctx | nindent 4 }}
+    app.kubernetes.io/component: frontend
+spec:
+  replicas: {{ $fe.replicas }}
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      {{- include "shop.selectorLabels" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "shop.labels" $ctx | nindent 8 }}
+        app.kubernetes.io/component: frontend
+    spec:
+      {{- include "shop.imagePullSecrets" $ | nindent 6 }}
+      # Kubernetes would inject MYSQL_PORT=tcp://..., REDIS_PORT=... for every Service and clobber our config.
+      enableServiceLinks: false
+      containers:
+        - name: nginx
+          image: {{ include "shop.image" (dict "root" $ "repository" $fe.repository) }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 80
+          env:
+            # Browsers only talk to their own origin; /api/ is proxied to the gateway Service.
+            - name: GATEWAY_UPSTREAM
+              value: "gateway"
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          resources:
+            {{- toYaml $.Values.frontends.resources | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "shop.labels" $ctx | nindent 4 }}
+spec:
+  selector:
+    {{- include "shop.selectorLabels" $ctx | nindent 4 }}
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+{{- end }}

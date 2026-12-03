@@ -1,0 +1,25 @@
+# Single-node k3s demo: images built locally and imported (scripts/k3s-deploy.sh), plain HTTP on *.localtest.me.
+image:
+  registry: ecommerce-local
+  tag: dev
+  pullPolicy: Never
+
+cookieSecure: "false"            # no TLS in this demo, so the refresh cookie must not be Secure
+
+services:
+  user: {replicas: 1, autoscaling: {enabled: true, minReplicas: 1, maxReplicas: 3, targetCPUUtilizationPercentage: 70}, pdb: {enabled: false, minAvailable: 1}}
+  product: {replicas: 1, autoscaling: {enabled: true, minReplicas: 1, maxReplicas: 3, targetCPUUtilizationPercentage: 70}, pdb: {enabled: false, minAvailable: 1}}
+  order: {replicas: 1, autoscaling: {enabled: true, minReplicas: 1, maxReplicas: 3, targetCPUUtilizationPercentage: 70}, pdb: {enabled: false, minAvailable: 1}}
+  notification: {replicas: 1, autoscaling: {enabled: true, minReplicas: 1, maxReplicas: 2, targetCPUUtilizationPercentage: 70}, pdb: {enabled: false, minAvailable: 1}}
+
+gateway:
+  replicas: 1
+  autoscaling: {enabled: true, minReplicas: 1, maxReplicas: 3, targetCPUUtilizationPercentage: 70}
+  pdb: {enabled: false, minAvailable: 1}
+
+frontends:
+  storefront: {host: shop.localtest.me, replicas: 1}
+  admin: {host: admin.shop.localtest.me, replicas: 1}
+
+infra:
+  persistence: {enabled: true, size: 2Gi, storageClass: ""}   # k3s ships the local-path provisioner

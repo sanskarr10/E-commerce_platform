@@ -1,0 +1,176 @@
+# Default values for the shop chart. Production-leaning: managed databases, TLS, no demo mail catcher.
+# For a single-node k3s demo use:  -f values-k3s.yaml
+
+image:
+  registry: ghcr.io/OWNER        # CI publishes ghcr.io/<owner>/ecommerce-<service>
+  tag: latest                    # pin a version or commit SHA in real deployments
+  pullPolicy: IfNotPresent
+imagePullSecrets: []             # e.g. [{name: ghcr-pull}] for a private registry
+
+# Every credential comes from ONE existing Secret that you create (scripts/k8s-secrets.sh does it).
+# The chart never stores secret values. Required keys:
+#   postgres-user, postgres-password, mysql-user, mysql-password, mysql-root-password,
+#   rabbitmq-user, rabbitmq-password, admin-email, admin-password, jwt_private.pem, jwt_public.pem
+secrets:
+  existingSecret: shop-secrets
+
+# Where the backing services live. The defaults point at the in-chart ones (infra.enabled=true);
+# for managed services set infra.enabled=false and put their hostnames here.
+hosts:
+  postgres: postgres
+  mysql: mysql
+  mysqlDatabase: catalog
+  redis: redis
+  rabbitmq: rabbitmq
+  smtpUrl: smtp://mailpit:1025
+mailFrom: "Shop <no-reply@shop.local>"
+
+environment: production          # user/order/payment ENVIRONMENT
+cookieSecure: "true"             # refresh-token cookie needs HTTPS; set "false" only for plain-HTTP demos
+
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true   # /tmp is an emptyDir
+  capabilities:
+    drop: [ALL]
+
+# Each backend service becomes a Deployment + Service (+ HPA, PDB). See templates/services.yaml.
+services:
+  user:
+    repository: ecommerce-user-service
+    runtime: python
+    uid: 10001
+    port: 8000
+    healthPath: /health
+    database: users_db
+    databaseScheme: postgresql+psycopg
+    migrate: [alembic, upgrade, head]
+    needs: {postgres: true, mysql: false, redis: false, rabbitmq: false, adminBootstrap: true, privateKey: true, publicKey: true, productUrl: false, smtp: false}
+    replicas: 2
+    autoscaling: {enabled: true, minReplicas: 2, maxReplicas: 6, targetCPUUtilizationPercentage: 70}
+    pdb: {enabled: true, minAvailable: 1}
+    resources:
+      requests: {cpu: 100m, memory: 192Mi}
+      limits: {memory: 384Mi}
+    extraEnv: []
+  product:
+    repository: ecommerce-product-service
+    runtime: node
+    uid: 1000
+    port: 3000
+    healthPath: /health
+    migrate: [node, src/migrate.js]
+    needs: {postgres: false, mysql: true, redis: true, rabbitmq: true, adminBootstrap: false, privateKey: false, publicKey: true, productUrl: false, smtp: false}
+    replicas: 2
+    autoscaling: {enabled: true, minReplicas: 2, maxReplicas: 6, targetCPUUtilizationPercentage: 70}
+    pdb: {enabled: true, minAvailable: 1}
+    resources:
+      requests: {cpu: 100m, memory: 128Mi}
+      limits: {memory: 256Mi}
+    extraEnv: []
+  order:
+    repository: ecommerce-order-service
+    runtime: python
+    uid: 10001
+    port: 8000
+    healthPath: /health
+    database: orders_db
+    databaseScheme: postgresql+psycopg
+    migrate: [alembic, upgrade, head]
+    needs: {postgres: true, mysql: false, redis: false, rabbitmq: true, adminBootstrap: false, privateKey: false, publicKey: true, productUrl: true, smtp: false}
+    replicas: 2
+    autoscaling: {enabled: true, minReplicas: 2, maxReplicas: 6, targetCPUUtilizationPercentage: 70}
+    pdb: {enabled: true, minAvailable: 1}
+    resources:
+      requests: {cpu: 100m, memory: 192Mi}
+      limits: {memory: 384Mi}
+    extraEnv: []
+  payment:
+    repository: ecommerce-payment-service
+    runtime: python
+    uid: 10001
+    port: 8000
+    healthPath: /health
+    database: payments_db
+    databaseScheme: postgresql+psycopg
+    migrate: [alembic, upgrade, head]
+    needs: {postgres: true, mysql: false, redis: false, rabbitmq: true, adminBootstrap: false, privateKey: false, publicKey: true, productUrl: false, smtp: false}
+    # One replica on purpose: the mock payment provider keeps its idempotency memory in-process.
+    # Swap in a real provider (which dedupes on its side) before scaling this out.
+    replicas: 1
+    autoscaling: {enabled: false, minReplicas: 1, maxReplicas: 1, targetCPUUtilizationPercentage: 70}
+    pdb: {enabled: false, minAvailable: 1}
+    resources:
+      requests: {cpu: 50m, memory: 160Mi}
+      limits: {memory: 320Mi}
+    extraEnv: []
+  notification:
+    repository: ecommerce-notification-service
+    runtime: node
+    uid: 1000
+    port: 3100
+    healthPath: /ready
+    migrate: []                  # the image migrates itself on start
+    needs: {postgres: true, mysql: false, redis: false, rabbitmq: true, adminBootstrap: false, privateKey: false, publicKey: true, productUrl: false, smtp: true}
+    database: notifications_db
+    databaseScheme: postgresql
+    replicas: 2
+    autoscaling: {enabled: true, minReplicas: 2, maxReplicas: 4, targetCPUUtilizationPercentage: 70}
+    pdb: {enabled: true, minAvailable: 1}
+    resources:
+      requests: {cpu: 50m, memory: 128Mi}
+      limits: {memory: 256Mi}
+    extraEnv: []
+
+gateway:
+  image: nginx:1.27-alpine
+  replicas: 2
+  resolver: ""                   # empty = kube-dns of the cluster (kube-dns.kube-system.svc.cluster.local)
+  autoscaling: {enabled: true, minReplicas: 2, maxReplicas: 6, targetCPUUtilizationPercentage: 70}
+  pdb: {enabled: true, minAvailable: 1}
+  resources:
+    requests: {cpu: 50m, memory: 32Mi}
+    limits: {memory: 128Mi}
+
+frontends:
+  storefront:
+    repository: ecommerce-storefront
+    host: shop.example.com
+    replicas: 2
+  admin:
+    repository: ecommerce-admin
+    host: admin.shop.example.com
+    replicas: 1
+  resources:
+    requests: {cpu: 20m, memory: 24Mi}
+    limits: {memory: 96Mi}
+
+ingress:
+  enabled: true
+  className: ""                  # "" = cluster default (traefik on k3s)
+  annotations: {}
+  tls:
+    enabled: false
+    secretName: shop-tls         # create with cert-manager or kubectl create secret tls
+
+# Demo-grade backing services so one `helm install` gives a working stack. For production use managed
+# Postgres/MySQL/Redis/RabbitMQ and set enabled=false (they are single replicas without backups).
+infra:
+  enabled: true
+  persistence: {enabled: true, size: 5Gi, storageClass: ""}
+  postgres: {image: "postgres:16-alpine", resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 512Mi}}}
+  mysql: {image: "mysql:8.4", resources: {requests: {cpu: 100m, memory: 512Mi}, limits: {memory: 1Gi}}}
+  redis: {image: "redis:7-alpine", resources: {requests: {cpu: 20m, memory: 32Mi}, limits: {memory: 128Mi}}}
+  rabbitmq: {image: "rabbitmq:3.13-management-alpine", resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 512Mi}}}
+  mailpit: {enabled: true, image: "axllent/mailpit:v1.27", resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {memory: 64Mi}}}
+
+metrics:
+  podAnnotations: true           # prometheus.io/scrape annotations on every backend pod
+  serviceMonitor:
+    enabled: false               # needs the Prometheus Operator CRDs (kube-prometheus-stack)
+    interval: 15s
+    labels: {}                   # e.g. {release: kube-prometheus-stack}

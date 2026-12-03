@@ -1,5 +1,7 @@
 # API gateway. The official nginx image renders this file with envsubst at startup
-# (only ${NGINX_RESOLVER} is substituted; nginx's own $variables are left alone).
+# (only ${NGINX_RESOLVER} and ${SERVICE_DNS_SUFFIX} are substituted; nginx's own $variables are left alone).
+# SERVICE_DNS_SUFFIX is empty in Docker Compose. In Kubernetes it is ".<namespace>.svc.cluster.local", because
+# nginx's resolver does not apply the search domains that make short service names work for other programs.
 
 limit_req_zone $binary_remote_addr zone=auth_zone:10m rate=5r/s;
 limit_req_zone $binary_remote_addr zone=api_zone:10m rate=20r/s;
@@ -27,11 +29,11 @@ server {
 
     # Upstreams are variables, so nginx resolves them per request. The gateway still
     # boots when a service is down or not built yet, and answers 503 instead of crashing.
-    set $user_service http://user-service:8000;
-    set $product_service http://product-service:3000;
-    set $order_service http://order-service:8000;
-    set $payment_service http://payment-service:8000;
-    set $notification_service http://notification-service:3100;
+    set $user_service http://user-service${SERVICE_DNS_SUFFIX}:8000;
+    set $product_service http://product-service${SERVICE_DNS_SUFFIX}:3000;
+    set $order_service http://order-service${SERVICE_DNS_SUFFIX}:8000;
+    set $payment_service http://payment-service${SERVICE_DNS_SUFFIX}:8000;
+    set $notification_service http://notification-service${SERVICE_DNS_SUFFIX}:3100;
 
     error_page 502 503 504 = @upstream_unavailable;
     location @upstream_unavailable {

@@ -1,0 +1,11 @@
+shop installed in namespace {{ .Release.Namespace }}.
+
+  Storefront: http{{ if .Values.ingress.tls.enabled }}s{{ end }}://{{ .Values.frontends.storefront.host }}
+  Admin:      http{{ if .Values.ingress.tls.enabled }}s{{ end }}://{{ .Values.frontends.admin.host }}
+
+Watch it come up:   kubectl -n {{ .Release.Namespace }} get pods -w
+Autoscaling:        kubectl -n {{ .Release.Namespace }} get hpa
+Without an Ingress: kubectl -n {{ .Release.Namespace }} port-forward svc/storefront 8081:80
+{{- if .Values.infra.mailpit.enabled }}
+Mail inbox:         kubectl -n {{ .Release.Namespace }} port-forward svc/mailpit 8025:8025
+{{- end }}

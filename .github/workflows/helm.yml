@@ -1,0 +1,71 @@
+name: helm
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "deploy/helm/**"
+      - "deploy/argocd/**"
+      - "gateway/**"
+      - "scripts/k8s-secrets.sh"
+      - "scripts/k3s-deploy.sh"
+      - ".github/workflows/helm.yml"
+  pull_request:
+    paths:
+      - "deploy/helm/**"
+      - "deploy/argocd/**"
+      - "gateway/**"
+      - "scripts/k8s-secrets.sh"
+      - "scripts/k3s-deploy.sh"
+      - ".github/workflows/helm.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: helm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  chart:
+    runs-on: ubuntu-latest
+    env:
+      CHART: deploy/helm/shop
+      KUBECONFORM_VERSION: v0.6.7
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install pyyaml
+      - name: Install kubeconform
+        run: |
+          curl -fsSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" | tar xz kubeconform
+          sudo mv kubeconform /usr/local/bin/
+      - name: Gateway copy in the chart matches the source (docker-compose uses the original)
+        run: diff -u gateway/nginx.conf.template "$CHART/files/gateway.conf.template"
+      - name: helm lint
+        run: |
+          helm lint "$CHART" --strict
+          helm lint "$CHART" --strict -f "$CHART/values-k3s.yaml"
+      - name: Render every supported combination and validate it
+        run: |
+          mkdir -p out
+          helm template shop "$CHART" -n shop > out/default.yaml
+          helm template shop "$CHART" -n shop -f "$CHART/values-k3s.yaml" > out/k3s.yaml
+          helm template shop "$CHART" -n shop --set infra.enabled=false --set ingress.tls.enabled=true --set metrics.serviceMonitor.enabled=true > out/managed.yaml
+          helm template shop "$CHART" -n shop --set infra.persistence.enabled=false --set ingress.enabled=false --set gateway.autoscaling.enabled=false > out/minimal.yaml
+          for f in out/*.yaml; do
+            echo "== $f"
+            kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.30.0 "$f"
+            python deploy/helm/tests/check_render.py "$f"
+          done
+      - name: Argo CD Application parses
+        run: python -c "import yaml,sys; list(yaml.safe_load_all(open('deploy/argocd/application.yaml')))"
+      - name: Shell scripts
+        run: |
+          sudo apt-get install -y shellcheck >/dev/null
+          shellcheck scripts/k8s-secrets.sh scripts/k3s-deploy.sh

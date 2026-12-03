@@ -1,0 +1,47 @@
+# Argo CD Application: Argo watches this repo and keeps the cluster equal to the chart (GitOps).
+# Install Argo CD first (https://argo-cd.readthedocs.io/en/stable/getting_started/), create the shared
+# Secret once (scripts/k8s-secrets.sh), edit repoURL / image.registry below, then:
+#   kubectl apply -f deploy/argocd/application.yaml
+# Argo renders the chart with Helm itself; secrets are never in Git, only referenced by name.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: shop
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/OWNER/ecommerce-platform.git
+    targetRevision: main
+    path: deploy/helm/shop
+    helm:
+      releaseName: shop
+      valuesObject:
+        image:
+          registry: ghcr.io/OWNER
+          tag: latest          # CI-bumped commit SHA in a real GitOps flow
+        frontends:
+          storefront: {host: shop.example.com}
+          admin: {host: admin.shop.example.com}
+        ingress:
+          tls: {enabled: true}
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: shop
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+    retry:
+      limit: 3
+      backoff: {duration: 10s, factor: 2, maxDuration: 2m}
+  # The HPA owns replica counts: do not report drift when it scales a Deployment.
+  ignoreDifferences:
+    - group: apps
+      kind: Deployment
+      jsonPointers:
+        - /spec/replicas

@@ -3,10 +3,10 @@
 A polyglot microservices e-commerce backend built to demonstrate service boundaries, event-driven
 design, caching, and a production-style DevOps workflow: Docker, Nginx gateway, GitHub Actions, and Kubernetes.
 
-> **Status: Phase 5 complete.** Infrastructure, API gateway, CI, the **User**, **Product**, **Order**, **Payment** and
-> **Notification** services (including the RabbitMQ checkout saga), the React **storefront** and **admin**, and
-> **Prometheus + Grafana** observability are implemented. The rest is in the
-> [roadmap](#roadmap). Replace `<you>/<repo>` in the badges below after pushing to GitHub.
+> **Status: all six phases complete.** Infrastructure, API gateway, CI, the **User**, **Product**, **Order**, **Payment** and
+> **Notification** services (including the RabbitMQ checkout saga), the React **storefront** and **admin**,
+> **Prometheus + Grafana** observability, and a **Helm chart** with HPA, Ingress, k3s deploy script, Argo CD app and k6 load tests.
+> See the [roadmap](#roadmap) and [known limitations](#known-limitations). Replace `<you>/<repo>` in the badges below after pushing to GitHub.
 
 ![user-service](https://github.com/<you>/<repo>/actions/workflows/user-service.yml/badge.svg)
 ![product-service](https://github.com/<you>/<repo>/actions/workflows/product-service.yml/badge.svg)
@@ -15,6 +15,7 @@ design, caching, and a production-style DevOps workflow: Docker, Nginx gateway, 
 ![notification-service](https://github.com/<you>/<repo>/actions/workflows/notification-service.yml/badge.svg)
 ![frontend](https://github.com/<you>/<repo>/actions/workflows/frontend.yml/badge.svg)
 ![platform-checks](https://github.com/<you>/<repo>/actions/workflows/platform-checks.yml/badge.svg)
+![helm](https://github.com/<you>/<repo>/actions/workflows/helm.yml/badge.svg)
 
 ## Architecture
 
@@ -91,7 +92,7 @@ make smoke   # end-to-end checks: auth, catalog, caching, and the whole checkout
 | **Observability** | Done | `/metrics` on every service, Prometheus with 12 alert rules (unit-tested with promtool), provisioned Grafana dashboard, per-queue RabbitMQ metrics |
 | **React storefront** | Done | Catalog with search/filter/sort, cart, checkout with an Idempotency-Key, **live order tracker** that follows the saga, my orders |
 | **React admin** | Done | Admin-only sign in, product CRUD, stock adjustment, archive, categories, order fulfilment, payments |
-| Helm chart / Kubernetes | Planned | |
+| **Helm chart / Kubernetes** | Done (render-verified) | `deploy/helm/shop`: Deployments, Services, HPA, PodDisruptionBudgets, Ingress, migrations as initContainers, optional in-chart infra; k3s script, Argo CD app, k6 load tests |
 
 ## Notification Service
 
@@ -283,6 +284,66 @@ migrations and seed are exercised by the integration suites, which run in CI aga
 The suites skip themselves when their environment variables are not set, and the MySQL suite refuses to run
 destructively on a database whose name does not contain `test`.
 
+## Kubernetes
+
+The chart in `deploy/helm/shop` deploys the five services, the nginx gateway, the storefront and the admin. Each backend
+service is one entry in `values.yaml` (`services:`) and one shared template produces its Deployment, Service,
+HorizontalPodAutoscaler (CPU, autoscaling/v2) and PodDisruptionBudget.
+
+```
+Ingress (traefik on k3s) ── shop.<host>        ──> storefront ─┐  nginx: /api/ -> gateway
+                         └─ admin.shop.<host>  ──> admin      ─┤
+                                                               v
+                                 gateway (nginx, same config as Compose) ──> user / product / order / payment / notification
+```
+
+**Try it on a single-node k3s** (needs docker, k3s, kubectl, helm):
+
+```bash
+make k3s-deploy          # builds the 7 images, imports them into k3s, creates the Secret, installs the chart
+# storefront: http://shop.localtest.me     admin: http://admin.shop.localtest.me   (*.localtest.me resolves to 127.0.0.1)
+kubectl -n shop get pods,hpa
+make load-test URL=http://shop.localtest.me PROFILE=load   # watch `kubectl -n shop get hpa -w` while it runs
+make k3s-uninstall
+```
+
+**Secrets.** The chart never contains secret values. It expects one existing Secret (`shop-secrets`) with the database,
+RabbitMQ and admin credentials and the JWT key pair. `scripts/k8s-secrets.sh` creates it with random passwords and a fresh RS256
+key pair and refuses to overwrite it (rotating the JWT key logs everyone out; rotating database passwords locks you out of the data).
+Connection URLs are assembled inside the pod from those keys (`$(PG_PASSWORD)`), so no password appears in a manifest.
+Only the user service gets the private key.
+
+**Migrations** run in an `initContainer` before each service starts. Alembic and the Node migrators take a database lock, so
+replicas starting together take turns (the concurrent-start race was reproduced and fixed with a PostgreSQL advisory lock).
+Trade-off: during a rolling update the old pods keep serving against the new schema, so migrations must stay backward compatible
+(add columns/tables first, remove them one release later).
+
+**Autoscaling.** HPAs target 70% CPU of the *requests*, so every container declares requests. Scale-down waits 5 minutes. The
+payment service is pinned to one replica because the mock provider keeps its idempotency memory in the process; a real provider
+removes that limit.
+
+**Backing services.** `infra.enabled=true` runs Postgres, MySQL, Redis, RabbitMQ and Mailpit as single-replica StatefulSets so one
+`helm install` works. They have no backups or HA: for production set `infra.enabled=false` and point `hosts.*` at managed services.
+
+**Observability.** Backend pods carry `prometheus.io/scrape` annotations. With the Prometheus Operator set
+`metrics.serviceMonitor.enabled=true` (and `metrics.serviceMonitor.labels.release=<your kube-prometheus-stack release>`). The alert rules
+in `deploy/observability/prometheus/alerts.yml` are plain Prometheus rules and can be loaded into any Prometheus.
+
+**GitOps.** `deploy/argocd/application.yaml` points Argo CD at the chart (auto-sync, prune, self-heal, HPA-owned replica
+counts ignored). `images.yml` publishes `ghcr.io/<owner>/ecommerce-<name>:<sha>` for it.
+
+**Load tests.** `deploy/k6/browse.js` (catalog traffic) and `checkout.js` (register, order with an Idempotency-Key, replay,
+wait for the saga) each have a 5-second `smoke` profile and a `load` profile with thresholds
+(`make load-test SCRIPT=checkout PROFILE=load`). Checkout orders really reserve stock, so a long run on a small catalog ends in
+legitimate "out of stock" cancellations.
+
+**Verification status.** `helm` itself could not be downloaded where this was built, so the chart was rendered with a small
+Go stand-in (text/template plus the Helm functions the chart uses), then checked with kubeconform (Kubernetes 1.30 schemas) and
+`deploy/helm/tests/check_render.py` (Service selectors, HPA targets, `$(VAR)` ordering, secret keys, Ingress backends, gateway
+upstreams, gateway-config drift) across four value combinations. The CI workflow `helm.yml` runs the same checks with real
+`helm lint`/`helm template`. Not yet run on a real cluster: pod startup, `readOnlyRootFilesystem`, the Ingress, HPA scaling.
+`k8s-e2e.yml` (manual) installs the chart into kind and runs the smoke tests; try it first.
+
 ## CI/CD
 
 Each service has a path-filtered workflow (`user-service.yml`, `product-service.yml`, `order-service.yml`,
@@ -293,6 +354,8 @@ Each service has a path-filtered workflow (`user-service.yml`, `product-service.
 3. **publish**: on `main` only, pushes `:<sha>` and `:latest` to GHCR
 
 `platform-checks.yml` runs ShellCheck, validates the Compose file and runs `nginx -t` on the gateway config.
+`helm.yml` lints and renders the chart and validates it with kubeconform; `images.yml` publishes all seven images to GHCR;
+`k8s-e2e.yml` (manual) installs the chart into a kind cluster and runs the smoke tests.
 Dependabot keeps pip, npm, Docker and Action versions current.
 
 > **Supply-chain note:** `aquasecurity/trivy-action` tags up to 0.34.2 were compromised in March 2026
@@ -369,10 +432,11 @@ and recorded in `schema_migrations`. A MySQL advisory lock makes concurrent repl
 - [x] Phase 3: Order and Payment services, RabbitMQ saga, idempotency keys
 - [x] Phase 4: React storefront and admin panel
 - [x] Phase 5: Notification service, Prometheus metrics, Grafana dashboard
-- [ ] Phase 6: Helm chart, HPA, Ingress, deploy to k3s, optional Argo CD and k6 load tests
+- [x] Phase 6: Helm chart, HPA, Ingress, deploy to k3s, optional Argo CD and k6 load tests
 
 ## Known limitations
 
+- **The chart has not run on a real cluster yet** (see *Kubernetes → Verification status*). There are no NetworkPolicies and no Alertmanager.
 - **No saga timeout or refunds.** An order stuck in `PENDING`/`STOCK_RESERVED` (for example after a message is dead-lettered)
   is not cancelled automatically, and a payment that succeeds for an already cancelled order is only logged as "refund
   required". A reaper job and refund flow are planned with the observability work.
