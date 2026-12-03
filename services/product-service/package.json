@@ -19,7 +19,7 @@
   "dependencies": {
     "amqplib": "^2.4.0",
     "express": "^5.3.0",
-    "ioredis": "^6.0.0",
+    "ioredis": "^6.1.0",
     "jsonwebtoken": "^9.0.3",
     "mysql2": "^3.24.6",
     "prom-client": "^15.1.3",
